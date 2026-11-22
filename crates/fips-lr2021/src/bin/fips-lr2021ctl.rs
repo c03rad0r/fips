@@ -44,12 +44,16 @@ enum Command {
     },
     /// Send PING and print bridge statistics.
     Status,
+    /// Print the persistent boot record and live radio/RAC counters.
+    Diag,
     /// Print received radio packets.
     Monitor {
         #[arg(long, default_value = "us2400")]
         band: String,
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+        #[arg(long)]
+        radio_payload: Option<u16>,
     },
     /// Send a small PER burst and report delivery.
     Per {
@@ -63,6 +67,8 @@ enum Command {
         peer_id: u32,
         #[arg(long, default_value_t = 1000)]
         timeout_ms: u64,
+        #[arg(long)]
+        radio_payload: Option<u16>,
     },
     /// Run the link-layer responder: ACK received frames and print them.
     Echo {
@@ -70,6 +76,8 @@ enum Command {
         band: String,
         #[arg(long, default_value_t = 30)]
         seconds: u64,
+        #[arg(long)]
+        radio_payload: Option<u16>,
     },
 }
 
@@ -129,9 +137,10 @@ fn run(args: Args) -> Result<(), String> {
             Ok(())
         }
         Command::Status => status(&args.serial, args.baud),
-        Command::Monitor { band, seconds } => {
+        Command::Diag => diag(&args.serial, args.baud),
+        Command::Monitor { band, seconds, radio_payload } => {
             let band = Band::parse(&band).ok_or_else(|| format!("unknown band '{band}'"))?;
-            monitor(&args.serial, args.baud, band, seconds, sync.clone())
+            monitor(&args.serial, args.baud, band, seconds, radio_payload, sync.clone())
         }
         Command::Per {
             band,
@@ -139,6 +148,7 @@ fn run(args: Args) -> Result<(), String> {
             size,
             peer_id,
             timeout_ms,
+            radio_payload,
         } => {
             let band = Band::parse(&band).ok_or_else(|| format!("unknown band '{band}'"))?;
             per(
@@ -149,12 +159,13 @@ fn run(args: Args) -> Result<(), String> {
                 size,
                 peer_id,
                 timeout_ms,
+                radio_payload,
                 sync.clone(),
             )
         }
-        Command::Echo { band, seconds } => {
+        Command::Echo { band, seconds, radio_payload } => {
             let band = Band::parse(&band).ok_or_else(|| format!("unknown band '{band}'"))?;
-            echo(&args.serial, args.baud, band, seconds, sync.clone())
+            echo(&args.serial, args.baud, band, seconds, radio_payload, sync.clone())
         }
     }
 }
@@ -216,6 +227,29 @@ fn hello(serial: &str, baud: u32) -> Result<(), String> {
     Err("no HELLO_ACK (is the bridge firmware running?)".to_string())
 }
 
+fn diag(serial: &str, baud: u32) -> Result<(), String> {
+    let mut bridge = SerialBridge::open(serial, baud).map_err(|e| e.to_string())?;
+    bridge
+        .write_frame(BridgeKind::Diag, &[])
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        for frame in bridge.read_frames(100).map_err(|e| e.to_string())? {
+            match frame.kind {
+                BridgeKind::DiagAck => {
+                    print!("{}", String::from_utf8_lossy(&frame.payload));
+                    return Ok(());
+                }
+                BridgeKind::Evt => {
+                    println!("event: {}", String::from_utf8_lossy(&frame.payload));
+                }
+                _ => {}
+            }
+        }
+    }
+    Err("no DIAG_ACK (is the bridge firmware current?)".to_string())
+}
+
 fn status(serial: &str, baud: u32) -> Result<(), String> {
     let mut bridge = SerialBridge::open(serial, baud).map_err(|e| e.to_string())?;
     bridge
@@ -264,12 +298,14 @@ fn monitor(
     baud: u32,
     band: Band,
     seconds: u64,
+    radio_payload: Option<u16>,
     sync: Option<String>,
 ) -> Result<(), String> {
     let cfg = Lr2021Config {
         port: Some(serial.to_string()),
         baud: Some(baud),
         band: Some(band),
+        radio_payload,
         sync_word: sync,
         ..Lr2021Config::default()
     };
@@ -307,12 +343,14 @@ fn per(
     size: usize,
     peer_id: u32,
     timeout_ms: u64,
+    radio_payload: Option<u16>,
     sync: Option<String>,
 ) -> Result<(), String> {
     let cfg = Lr2021Config {
         port: Some(serial.to_string()),
         baud: Some(baud),
         band: Some(band),
+        radio_payload,
         sync_word: sync,
         ..Lr2021Config::default()
     };
@@ -390,12 +428,14 @@ fn echo(
     baud: u32,
     band: Band,
     seconds: u64,
+    radio_payload: Option<u16>,
     sync: Option<String>,
 ) -> Result<(), String> {
     let cfg = Lr2021Config {
         port: Some(serial.to_string()),
         baud: Some(baud),
         band: Some(band),
+        radio_payload,
         sync_word: sync,
         local_id: Some(2),
         ..Lr2021Config::default()

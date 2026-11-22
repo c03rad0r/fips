@@ -43,6 +43,10 @@ pub struct LinkStats {
     pub crc_errors: u64,
     pub acks_tx: u64,
     pub acks_rx: u64,
+    pub acks_matched: u64,
+    pub acks_no_pending: u64,
+    pub acks_wrong_frag: u64,
+    pub acks_bad: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -68,12 +72,24 @@ struct Reassembly {
     last_update: u64,
 }
 
+/// An ACK that is held briefly so a multi-fragment burst can finish before the
+/// half-duplex radio turns around.
+struct PendingAck {
+    src: u32,
+    epoch: u16,
+    seq: u16,
+    frag_count: u8,
+    bitmap: Vec<u8>,
+    due_ms: u64,
+}
+
 pub struct Link {
     cfg: LinkConfig,
     epoch: u16,
     next_seq: u16,
     pending: BTreeMap<u16, Pending>,
     reassembly: HashMap<(u32, u16, u16), Reassembly>,
+    pending_acks: HashMap<(u32, u16, u16), PendingAck>,
     completed: HashMap<(u32, u16, u16), u64>,
     stats: LinkStats,
 }
@@ -99,6 +115,7 @@ impl Link {
             next_seq: 1,
             pending: BTreeMap::new(),
             reassembly: HashMap::new(),
+            pending_acks: HashMap::new(),
             completed: HashMap::new(),
             stats: LinkStats::default(),
         })
@@ -122,6 +139,29 @@ impl Link {
 
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn is_master(&self) -> bool {
+        self.cfg.is_master
+    }
+
+    /// Encode a link-layer poll. The master sends one when it has no data so
+    /// the slave can transmit its own queued frames.
+    pub fn poll_frame(&self) -> Result<Vec<u8>, LinkError> {
+        let frame = Frame {
+            kind: FrameKind::Poll,
+            flags: 0,
+            src: self.cfg.local_id,
+            dst: BROADCAST_ID,
+            epoch: self.epoch,
+            seq: 0,
+            frag_idx: 0,
+            frag_count: 0,
+            payload: &[],
+        };
+        let mut buf = Vec::with_capacity(HEADER_SIZE + CRC_SIZE);
+        frame.encode(&mut buf)?;
+        Ok(buf)
     }
 
     pub fn reassembly_len(&self) -> usize {
@@ -211,7 +251,7 @@ impl Link {
         match frame.kind {
             FrameKind::Data => self.process_data(&frame, now),
             FrameKind::Ack | FrameKind::Nack => self.process_ack(&frame, now),
-            FrameKind::Beacon => Ok(RxOutcome::default()),
+            FrameKind::Beacon | FrameKind::Poll => Ok(RxOutcome::default()),
         }
     }
 
@@ -235,11 +275,12 @@ impl Link {
         let key = (frame.src, frame.epoch, frame.seq);
         if self.completed.contains_key(&key) {
             self.stats.duplicates += 1;
-            return self.ack_outcome(
+            return self.queue_ack(
                 frame,
                 frag_count,
                 &vec![0xFF; bitmap_len(frag_count)],
-                false,
+                true,
+                now,
             );
         }
 
@@ -271,7 +312,7 @@ impl Link {
         let complete = (0..frag_count).all(|idx| bitmap_get(&entry.bitmap, idx));
         if !complete {
             let bitmap = entry.bitmap.clone();
-            return self.ack_outcome(frame, frag_count, &bitmap, false);
+            return self.queue_ack(frame, frag_count, &bitmap, false, now);
         }
 
         let last_len = entry.lens[(frag_count - 1) as usize];
@@ -282,23 +323,28 @@ impl Link {
         self.completed.insert(key, now);
         self.stats.frames_rx += 1;
 
-        let mut outcome = self.ack_outcome(frame, frag_count, &bitmap, false)?;
+        let mut outcome = self.queue_ack(frame, frag_count, &bitmap, true, now)?;
         outcome.delivered.push((frame.src, data));
         Ok(outcome)
     }
 
     fn process_ack(&mut self, frame: &Frame<'_>, now: u64) -> Result<RxOutcome, LinkError> {
         let Some((frag_count, bitmap)) = parse_ack_payload(frame.payload) else {
+            self.stats.acks_rx += 1;
+            self.stats.acks_bad += 1;
             return Ok(RxOutcome::default());
         };
         self.stats.acks_rx += 1;
 
         let Some(pending) = self.pending.get_mut(&frame.seq) else {
+            self.stats.acks_no_pending += 1;
             return Ok(RxOutcome::default());
         };
         if frag_count as usize != pending.encoded.len() {
+            self.stats.acks_wrong_frag += 1;
             return Ok(RxOutcome::default());
         }
+        self.stats.acks_matched += 1;
         for idx in 0..frag_count {
             if bitmap_get(bitmap, idx) {
                 if let Some(slot) = pending.acked.get_mut(idx as usize) {
@@ -327,13 +373,57 @@ impl Link {
         })
     }
 
-    fn ack_outcome(
+    /// Immediate ACK when `ack_delay_ms` is zero, otherwise hold the ACK until
+    /// the burst has had time to arrive. `poll()` emits it.
+    fn queue_ack(
         &mut self,
         frame: &Frame<'_>,
         frag_count: u8,
         bitmap: &[u8],
-        nack: bool,
+        complete: bool,
+        now: u64,
     ) -> Result<RxOutcome, LinkError> {
+        // A complete message is safe to ACK at once: the sender has finished
+        // its fragment burst. Only a partial message needs the delay.
+        if complete || self.cfg.ack_delay_ms == 0 {
+            return self.ack_outcome(frame, frag_count, bitmap, false);
+        }
+        let key = (frame.src, frame.epoch, frame.seq);
+        if self.pending_acks.len() >= 256 && !self.pending_acks.contains_key(&key) {
+            // Bound the map if the peer never acknowledges; the oldest entry is
+            // the least useful and will be retransmitted anyway.
+            if let Some(oldest) = self
+                .pending_acks
+                .iter()
+                .min_by_key(|(_, ack)| ack.due_ms)
+                .map(|(key, _)| *key)
+            {
+                self.pending_acks.remove(&oldest);
+            }
+        }
+        self.pending_acks.insert(
+            key,
+            PendingAck {
+                src: frame.src,
+                epoch: frame.epoch,
+                seq: frame.seq,
+                frag_count,
+                bitmap: bitmap.to_vec(),
+                due_ms: now + self.cfg.ack_delay_ms,
+            },
+        );
+        Ok(RxOutcome::default())
+    }
+
+    fn encode_ack(
+        &mut self,
+        dst: u32,
+        epoch: u16,
+        seq: u16,
+        frag_count: u8,
+        bitmap: &[u8],
+        nack: bool,
+    ) -> Result<Vec<u8>, LinkError> {
         let payload = ack_payload(frag_count, bitmap);
         let ack = Frame {
             kind: if nack {
@@ -343,9 +433,9 @@ impl Link {
             },
             flags: 0,
             src: self.cfg.local_id,
-            dst: frame.src,
-            epoch: frame.epoch,
-            seq: frame.seq,
+            dst,
+            epoch,
+            seq,
             frag_idx: 0,
             frag_count: 0,
             payload: &payload,
@@ -353,6 +443,17 @@ impl Link {
         let mut buf = Vec::with_capacity(HEADER_SIZE + payload.len() + CRC_SIZE);
         ack.encode(&mut buf)?;
         self.stats.acks_tx += 1;
+        Ok(buf)
+    }
+
+    fn ack_outcome(
+        &mut self,
+        frame: &Frame<'_>,
+        frag_count: u8,
+        bitmap: &[u8],
+        nack: bool,
+    ) -> Result<RxOutcome, LinkError> {
+        let buf = self.encode_ack(frame.src, frame.epoch, frame.seq, frag_count, bitmap, nack)?;
         Ok(RxOutcome {
             delivered: Vec::new(),
             outbound: vec![buf],
@@ -396,7 +497,23 @@ impl Link {
             .collect();
         for key in stale {
             self.reassembly.remove(&key);
+            self.pending_acks.remove(&key);
             self.stats.dropped_rx += 1;
+        }
+
+        let due: Vec<_> = self
+            .pending_acks
+            .iter()
+            .filter(|(_, ack)| now >= ack.due_ms)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            let Some(ack) = self.pending_acks.remove(&key) else {
+                continue;
+            };
+            if let Ok(buf) = self.encode_ack(ack.src, ack.epoch, ack.seq, ack.frag_count, &ack.bitmap, false) {
+                out.push(buf);
+            }
         }
 
         self.completed
@@ -423,6 +540,46 @@ mod tests {
         a.epoch = 10;
         b.epoch = 20;
         (a, b)
+    }
+
+    #[test]
+    fn partial_message_ack_is_delayed_and_complete_ack_is_immediate() {
+        let mut a = Link::new(LinkConfig {
+            local_id: 1,
+            ack_delay_ms: 10,
+            ..LinkConfig::default()
+        })
+        .unwrap();
+        let mut b = Link::new(LinkConfig {
+            local_id: 2,
+            ack_delay_ms: 10,
+            ..LinkConfig::default()
+        })
+        .unwrap();
+        a.epoch = 10;
+        b.epoch = 20;
+
+        let data = vec![0x33; 400];
+        let packets = a.submit(&data, 2, 0).unwrap();
+        assert_eq!(packets.len(), 2, "400 bytes is two fragments");
+
+        // First fragment only: the bitmap ACK waits, so the sender's burst has
+        // time to arrive.
+        let first = b.process(&packets[0], 100).unwrap();
+        assert!(first.outbound.is_empty());
+        assert!(first.delivered.is_empty());
+        assert!(b.poll(109).is_empty(), "partial ACK is not due yet");
+        let partial = b.poll(110);
+        assert_eq!(partial.len(), 1, "partial bitmap ACK after the delay");
+
+        // The final fragment completes the message and is ACKed immediately.
+        let second = b.process(&packets[1], 111).unwrap();
+        assert_eq!(second.outbound.len(), 1, "complete ACK is immediate");
+        assert_eq!(second.delivered.len(), 1);
+        assert_eq!(second.delivered[0].1, data);
+
+        a.process(&second.outbound[0], 112).unwrap();
+        assert_eq!(a.pending_len(), 0);
     }
 
     #[test]

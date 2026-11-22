@@ -153,12 +153,20 @@ impl RadioProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkConfig {
     pub local_id: u32,
+    /// True for the node that may initiate transmissions and poll the peer.
+    /// The other node transmits only after receiving a frame. Required on a
+    /// half-duplex medium where both ends cannot transmit at once.
+    pub is_master: bool,
     /// Largest FIPS frame accepted from / delivered to FIPS.
     pub mtu: u16,
     /// Raw radio packet size; must match the bridge configuration.
     pub radio_payload: u16,
     pub max_retries: u8,
     pub ack_timeout_ms: u64,
+    /// Delay an ACK so all fragments of a burst arrive before the receiver
+    /// turns the half-duplex radio around. Zero keeps the immediate-ACK
+    /// behavior used by the unit tests.
+    pub ack_delay_ms: u64,
     pub reassembly_timeout_ms: u64,
     pub dedup_window_ms: u64,
 }
@@ -167,10 +175,12 @@ impl Default for LinkConfig {
     fn default() -> Self {
         Self {
             local_id: 1,
+            is_master: true,
             mtu: 1400,
             radio_payload: 255,
             max_retries: 3,
             ack_timeout_ms: 40,
+            ack_delay_ms: 0,
             reassembly_timeout_ms: 500,
             dedup_window_ms: 5_000,
         }
@@ -246,6 +256,21 @@ pub struct Lr2021Config {
     pub ack_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u8>,
+    /// Hold an ACK for this many milliseconds so a multi-fragment burst can
+    /// finish before the receiver transmits. Recommended: 10 on half-duplex
+    /// FLRC. Default 0 (immediate ACK).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_delay_ms: Option<u64>,
+    /// Minimum spacing between host->bridge radio frames. The bridge's radio
+    /// queue is small and drains at roughly the FLRC inter-frame guard, so the
+    /// host must not write bursts faster than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_pacing_ms: Option<u64>,
+    /// Half-duplex role. `true` (default) may initiate and poll; `false` waits
+    /// for a poll or data frame before transmitting. Set exactly one end to
+    /// false on a point-to-point link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<bool>,
 }
 
 impl Lr2021Config {
@@ -308,6 +333,7 @@ impl Lr2021Config {
         let profile = self.profile()?;
         let mut cfg = LinkConfig {
             local_id: self.local_id(),
+            is_master: self.master.unwrap_or(true),
             radio_payload: profile.radio_payload,
             ..LinkConfig::default()
         };
@@ -319,6 +345,12 @@ impl Lr2021Config {
         }
         if let Some(max_retries) = self.max_retries {
             cfg.max_retries = max_retries;
+        }
+        if let Some(ack_delay_ms) = self.ack_delay_ms {
+            cfg.ack_delay_ms = ack_delay_ms;
+        }
+        if cfg.ack_delay_ms >= cfg.ack_timeout_ms {
+            return Err("ack_delay_ms must be smaller than ack_timeout_ms".to_string());
         }
         if cfg.mtu < 64 {
             return Err("mtu must be at least 64".to_string());

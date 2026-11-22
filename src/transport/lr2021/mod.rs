@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{RecvTimeoutError, Sender, bounded, unbounded};
 
 use crate::config::Lr2021Config;
 use crate::transport::{
@@ -29,6 +29,11 @@ pub struct Lr2021Transport {
     mtu: u16,
     link: Arc<Mutex<Option<Link>>>,
     tx_packets: Sender<Vec<Vec<u8>>>,
+    /// FIPS frames waiting to be submitted. The submitter keeps at most one
+    /// link message in flight so a half-duplex radio never has data and an ACK
+    /// crossing on the air at the same time.
+    submit_tx: Sender<(u32, Vec<u8>)>,
+    tx_pacing_ms: u64,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -41,7 +46,9 @@ impl Lr2021Transport {
         packet_tx: PacketTx,
     ) -> Self {
         let mtu = config.mtu.unwrap_or(1400);
+        let tx_pacing_ms = config.tx_pacing_ms.unwrap_or(0);
         let (tx_packets, _rx_packets) = unbounded();
+        let (submit_tx, _submit_rx) = bounded(128);
         Self {
             transport_id,
             name,
@@ -51,6 +58,8 @@ impl Lr2021Transport {
             mtu,
             link: Arc::new(Mutex::new(None)),
             tx_packets,
+            submit_tx,
+            tx_pacing_ms,
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
         }
@@ -74,6 +83,7 @@ impl Lr2021Transport {
             .link_config()
             .map_err(TransportError::StartFailed)?;
 
+        let is_master = link_cfg.is_master;
         let (reader, link) = fips_lr2021::open_device(&bridge_cfg, link_cfg)
             .map_err(|e| TransportError::StartFailed(e.to_string()))?;
         let mut writer = reader
@@ -87,18 +97,144 @@ impl Lr2021Transport {
         let transport_id = self.transport_id;
         let (tx_packets, rx_packets) = unbounded::<Vec<Vec<u8>>>();
         self.tx_packets = tx_packets.clone();
+        let (ack_packets, ack_rx) = unbounded::<Vec<u8>>();
+        let (submit_tx, submit_rx) = bounded::<(u32, Vec<u8>)>(128);
+        self.submit_tx = submit_tx;
+        let opportunity = Arc::new(AtomicBool::new(false));
 
-        // Writer: every radio packet and ACK is serialized here.
+        // Writer: ACKs have priority over queued data, and every frame is
+        // paced so the bridge's small radio queue cannot overflow.
         let writer_stop = Arc::clone(&stop);
+        let pacing_ms = self.tx_pacing_ms;
         self.threads.push(thread::spawn(move || {
             while !writer_stop.load(Ordering::Relaxed) {
-                match rx_packets.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Ok(packets) => {
-                        if let Err(e) = send_packets(&mut writer, &packets) {
+                while let Ok(ack) = ack_rx.try_recv() {
+                    if let Err(e) = writer.write_frame(BridgeKind::Tx, &ack) {
+                        tracing::warn!(error = %e, "lr2021 serial write failed");
+                    }
+                    if pacing_ms > 0 {
+                        thread::sleep(std::time::Duration::from_millis(pacing_ms));
+                    }
+                }
+                let batch = match rx_packets.recv_timeout(std::time::Duration::from_millis(10))
+                {
+                    Ok(batch) => Some(batch),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if let Some(packets) = batch {
+                    for packet in &packets {
+                        // An ACK that arrived mid-batch goes out first.
+                        while let Ok(ack) = ack_rx.try_recv() {
+                            if let Err(e) = writer.write_frame(BridgeKind::Tx, &ack) {
+                                tracing::warn!(error = %e, "lr2021 serial write failed");
+                            }
+                            if pacing_ms > 0 {
+                                thread::sleep(std::time::Duration::from_millis(pacing_ms));
+                            }
+                        }
+                        if let Err(e) = writer.write_frame(BridgeKind::Tx, packet) {
                             tracing::warn!(error = %e, "lr2021 serial write failed");
+                            break;
+                        }
+                        if pacing_ms > 0 {
+                            thread::sleep(std::time::Duration::from_millis(pacing_ms));
                         }
                     }
-                    Err(_) => {}
+                }
+            }
+        }));
+
+        // Submitter: one link message in flight, and on a half-duplex link only
+        // the master initiates. A slave waits for a frame from the master; a
+        // master polls when it has nothing else to send.
+        let submitter_link = Arc::clone(&link);
+        let submitter_stop = Arc::clone(&stop);
+        let submitter_tx = tx_packets.clone();
+        let submitter_opportunity = Arc::clone(&opportunity);
+        self.threads.push(thread::spawn(move || {
+            let mut last_poll = std::time::Instant::now();
+            while !submitter_stop.load(Ordering::Relaxed) {
+                let (dst, data) =
+                    match submit_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                        Ok(item) => item,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if is_master
+                                && last_poll.elapsed()
+                                    >= std::time::Duration::from_millis(20)
+                            {
+                                let poll = {
+                                    let guard = submitter_link.lock().unwrap();
+                                    guard.as_ref().and_then(|link| {
+                                        if link.pending_len() == 0 {
+                                            link.poll_frame().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                };
+                                if let Some(poll) = poll {
+                                    let _ = submitter_tx.send(vec![poll]);
+                                    last_poll = std::time::Instant::now();
+                                    // Listen long enough for the slave's response.
+                                    thread::sleep(std::time::Duration::from_millis(15));
+                                }
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+
+                if !is_master {
+                    let mut granted = false;
+                    for _ in 0..1000 {
+                        if submitter_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if submitter_opportunity.swap(false, Ordering::AcqRel) {
+                            granted = true;
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    if !granted {
+                        tracing::warn!("lr2021 slave got no poll; dropping a frame");
+                        continue;
+                    }
+                }
+
+                loop {
+                    if submitter_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let packets = {
+                        let mut guard = submitter_link.lock().unwrap();
+                        let Some(link) = guard.as_mut() else {
+                            break;
+                        };
+                        if link.pending_len() > 0 {
+                            None
+                        } else {
+                            match link.submit(&data, dst, now_ms()) {
+                                Ok(packets) => Some(packets),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "lr2021 submit failed");
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if let Some(packets) = packets {
+                        let _ = submitter_tx.send(packets);
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+
+                // Give the peer a moment to send its ACK or its own frame
+                // before the master starts the next message.
+                if is_master {
+                    thread::sleep(std::time::Duration::from_millis(3));
                 }
             }
         }));
@@ -106,8 +242,9 @@ impl Lr2021Transport {
         // Reader: radio packets -> link -> ACKs / FIPS packets.
         let reader_link = Arc::clone(&link);
         let reader_stop = Arc::clone(&stop);
-        let reader_tx = tx_packets.clone();
+        let reader_ack_tx = ack_packets.clone();
         let reader_packet_tx = packet_tx.clone();
+        let reader_opportunity = Arc::clone(&opportunity);
         self.threads.push(thread::spawn(move || {
             let mut bridge = reader;
             while !reader_stop.load(Ordering::Relaxed) {
@@ -132,8 +269,11 @@ impl Lr2021Transport {
                     };
                     match link.process(&rx.data, now_ms()) {
                         Ok(outcome) => {
-                            if !outcome.outbound.is_empty() {
-                                let _ = reader_tx.send(outcome.outbound);
+                            // Any frame from the peer grants the slave one
+                            // transmit opportunity.
+                            reader_opportunity.store(true, Ordering::Release);
+                            for ack in outcome.outbound {
+                                let _ = reader_ack_tx.send(ack);
                             }
                             for (src, data) in outcome.delivered {
                                 let addr = id_to_addr(src);
@@ -154,8 +294,9 @@ impl Lr2021Transport {
         // Retransmit / expiry timer.
         let timer_link = Arc::clone(&link);
         let timer_stop = Arc::clone(&stop);
-        let timer_tx = tx_packets;
+        let timer_tx = tx_packets.clone();
         self.threads.push(thread::spawn(move || {
+            let mut last_stats = std::time::Instant::now();
             while !timer_stop.load(Ordering::Relaxed) {
                 thread::sleep(std::time::Duration::from_millis(10));
                 let mut guard = timer_link.lock().unwrap();
@@ -163,6 +304,28 @@ impl Lr2021Transport {
                     let packets = link.poll(now_ms());
                     if !packets.is_empty() {
                         let _ = timer_tx.send(packets);
+                    }
+                    if last_stats.elapsed() >= std::time::Duration::from_secs(1) {
+                        last_stats = std::time::Instant::now();
+                        let stats = link.stats().clone();
+                        tracing::info!(
+                            master = is_master,
+                            frames_tx = stats.frames_tx,
+                            frames_rx = stats.frames_rx,
+                            acks_tx = stats.acks_tx,
+                            acks_rx = stats.acks_rx,
+                            acks_matched = stats.acks_matched,
+                            acks_no_pending = stats.acks_no_pending,
+                            acks_wrong_frag = stats.acks_wrong_frag,
+                            acks_bad = stats.acks_bad,
+                            retransmits = stats.retransmits,
+                            dropped_tx = stats.dropped_tx,
+                            dropped_rx = stats.dropped_rx,
+                            crc_errors = stats.crc_errors,
+                            pending = link.pending_len(),
+                            reassembly = link.reassembly_len(),
+                            "lr2021 link stats"
+                        );
                     }
                 }
             }
@@ -219,21 +382,15 @@ impl Transport for Lr2021Transport {
             return Err(TransportError::NotStarted);
         }
         let dst = addr_to_id(addr)?;
-        let now = now_ms();
-        let mut guard = self.link.lock().unwrap();
-        let link = guard.as_mut().ok_or(TransportError::NotStarted)?;
-        if data.len() > link.mtu() as usize {
+        if data.len() > self.mtu as usize {
             return Err(TransportError::MtuExceeded {
                 packet_size: data.len(),
-                mtu: link.mtu(),
+                mtu: self.mtu,
             });
         }
-        let packets = link
-            .submit(data, dst, now)
-            .map_err(|e| TransportError::SendFailed(e.to_string()))?;
-        self.tx_packets
-            .send(packets)
-            .map_err(|_| TransportError::SendFailed("writer stopped".to_string()))?;
+        self.submit_tx
+            .try_send((dst, data.to_vec()))
+            .map_err(|_| TransportError::SendFailed("lr2021 submit queue full".to_string()))?;
         Ok(())
     }
 

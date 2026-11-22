@@ -28,6 +28,8 @@ pub enum BridgeKind {
     Evt = 8,
     Ping = 9,
     Pong = 10,
+    Diag = 11,
+    DiagAck = 12,
 }
 
 impl BridgeKind {
@@ -43,6 +45,8 @@ impl BridgeKind {
             8 => Some(Self::Evt),
             9 => Some(Self::Ping),
             10 => Some(Self::Pong),
+            11 => Some(Self::Diag),
+            12 => Some(Self::DiagAck),
             _ => None,
         }
     }

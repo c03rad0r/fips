@@ -22,6 +22,9 @@ pub enum FrameKind {
     Ack = 1,
     Nack = 2,
     Beacon = 3,
+    /// Link-layer poll. Grants the peer one transmit opportunity on a
+    /// half-duplex medium. Never delivered to FIPS.
+    Poll = 4,
 }
 
 impl FrameKind {
@@ -31,6 +34,7 @@ impl FrameKind {
             1 => Some(Self::Ack),
             2 => Some(Self::Nack),
             3 => Some(Self::Beacon),
+            4 => Some(Self::Poll),
             _ => None,
         }
     }
